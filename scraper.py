@@ -1,22 +1,70 @@
 import os
 import re
-from datetime import datetime, date
-from dateutil import parser
+import xml.etree.ElementTree as ET
+from datetime import date, timedelta
 import psycopg2
 from psycopg2.extras import RealDictCursor
 import requests
-from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 
 load_dotenv()
 
 DATABASE_URL = os.environ.get("DATABASE_URL")
 
+STATE_BOARD_MAPPINGS = {
+    "Andhra Pradesh": ["appsc", "slprb.ap", "ap police", "andhra pradesh"],
+    "Assam": ["apsc", "slprb assam", "assam psc", "assam police", "assam"],
+    "Bihar": ["bpsc", "bssc", "bpssc", "csbc", "bihar police", "bihar"],
+    "Gujarat": ["gpsc", "gsssb", "gpssb", "gujarat police", "gujarat"],
+    "Haryana": ["hpsc", "hssc", "haryana police", "haryana"],
+    "Karnataka": ["kpsc", "ksp", "kea", "karnataka police", "karnataka"],
+    "Kerala": ["kerala psc", "kpsc kerala", "kerala police", "kerala"],
+    "Madhya Pradesh": ["mppsc", "mppeb", "mp vyapam", "mp police", "madhya pradesh"],
+    "Maharashtra": ["mpsc", "mahapolice", "maharashtra police", "maharashtra"],
+    "Odisha": ["opsc", "ossc", "osssc", "odisha police", "odisha"],
+    "Punjab": ["ppsc", "psssb", "punjab police", "punjab"],
+    "Rajasthan": ["rpsc", "rsmssb", "rajasthan police", "rajasthan"],
+    "Tamil Nadu": ["tnpsc", "tnusrb", "tntrb", "tn mrb", "tamil nadu police", "tamil nadu"],
+    "Telangana": ["tspsc", "tslprb", "telangana police", "telangana"],
+    "Uttar Pradesh": ["uppsc", "upsssc", "upprpb", "up police", "uttar pradesh"],
+    "West Bengal": ["wbpsc", "wbprb", "wb police", "west bengal"],
+    "Delhi": ["dsssb", "delhi police", "delhi"]
+}
+
 def get_db_connection():
     return psycopg2.connect(DATABASE_URL, cursor_factory=RealDictCursor)
 
+def detect_exam_metadata(title: str):
+    title_lower = title.lower()
+    detected_state = None
+    
+    for state, keywords in STATE_BOARD_MAPPINGS.items():
+        if any(re.search(rf"\b{re.escape(k)}\b", title_lower) for k in keywords):
+            detected_state = state
+            break
+
+    exam_type = "State" if detected_state else "Central"
+
+    if any(k in title_lower for k in ["civil service", "ias", "psc", "group 1", "group 2", "group 4"]):
+        category = "Civil Services / State PSC"
+    elif any(k in title_lower for k in ["bank", "ibps", "sbi", "rbi", "po", "clerk", "nabard"]):
+        category = "Banking"
+    elif any(k in title_lower for k in ["railway", "rrb", "ntpc", "alp", "je"]):
+        category = "Railways"
+    elif any(k in title_lower for k in ["ssc", "cgl", "chsl", "mts", "cpo", "gd"]):
+        category = "Staff Selection Commission"
+    elif any(k in title_lower for k in ["nda", "cds", "afcat", "army", "navy", "defense"]):
+        category = "Defense"
+    elif any(k in title_lower for k in ["police", "constable", "sub inspector", "si"]):
+        category = "Police"
+    elif any(k in title_lower for k in ["tet", "teacher", "pgt", "tgt"]):
+        category = "Teaching"
+    else:
+        category = "General Recruitment"
+
+    return exam_type, detected_state, category
+
 def upsert_exam(exam_data: dict):
-    """Inserts an exam if it doesn't exist, updates if it does."""
     conn = get_db_connection()
     cursor = conn.cursor()
     try:
@@ -31,172 +79,71 @@ def upsert_exam(exam_data: dict):
             %(application_start_date)s, %(application_last_date)s, %(exam_date)s,
             %(total_vacancies)s, %(eligibility_criteria)s, %(direct_link)s
         )
-        ON CONFLICT (title, application_last_date) 
-        DO UPDATE SET 
-            direct_link = EXCLUDED.direct_link,
-            total_vacancies = COALESCE(EXCLUDED.total_vacancies, exams.total_vacancies);
+        ON CONFLICT (title, application_last_date) DO NOTHING;
         """
         cursor.execute(sql, exam_data)
+        if cursor.rowcount > 0:
+            print(f"✅ Saved: {exam_data['title'][:70]}...")
         conn.commit()
     except Exception as e:
-        print(f"Error saving {exam_data.get('title')}: {e}")
+        print(f"❌ DB Error: {e}")
         conn.rollback()
     finally:
         cursor.close()
         conn.close()
 
-def parse_date_safe(date_str: str) -> date:
-    """Attempts to parse varied date strings into a standard date object."""
-    try:
-        return parser.parse(date_str, dayfirst=True).date()
-    except Exception:
-        return None
-
-def scrape_upsc_notifications():
-    """Scrapes official UPSC recruitment notices."""
-    print("Fetching UPSC Active Exams...")
-    url = "https://upsc.gov.in/examinations/active-exams"
-    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
-    
-    try:
-        response = requests.get(url, headers=headers, timeout=10)
-        if response.status_code != 200:
-            print("Failed to reach UPSC portal.")
-            return
-
-        soup = BeautifulSoup(response.text, "html.parser")
-        table = soup.find("table")
-        if not table:
-            return
-
-        rows = table.find_all("tr")[1:]  # Skip header
-        for row in rows:
-            cols = [c.get_text(strip=True) for c in row.find_all("td")]
-            if len(cols) >= 4:
-                title = cols[0]
-                start_date = parse_date_safe(cols[1])
-                last_date = parse_date_safe(cols[2])
-
-                if title and start_date and last_date:
-                    upsert_exam({
-                        "title": f"UPSC - {title}",
-                        "exam_type": "Central",
-                        "state_name": None,
-                        "category": "Civil Services",
-                        "application_start_date": start_date,
-                        "application_last_date": last_date,
-                        "exam_date": None,
-                        "total_vacancies": None,
-                        "eligibility_criteria": "Refer to official UPSC notification circular.",
-                        "direct_link": "https://upsc.gov.in/examinations/active-exams"
-                    })
-    except Exception as e:
-        print(f"UPSC scraping error: {e}")
-
-def run_seed_ingestion():
-    """
-    Ingests initial pan-India baseline for major Central & State exams.
-    In production, this is supplemented by live RSS feeds.
-    """
-    baseline_exams = [
-        # Central - SSC
-        {
-            "title": "SSC Combined Graduate Level (CGL)",
-            "exam_type": "Central",
-            "state_name": None,
-            "category": "Central SSC",
-            "application_start_date": "2026-06-24",
-            "application_last_date": "2026-07-27",
-            "exam_date": "2026-09-15",
-            "total_vacancies": 17727,
-            "eligibility_criteria": "Bachelor's Degree in any discipline",
-            "direct_link": "https://ssc.gov.in"
-        },
-        # Central - Banking
-        {
-            "title": "IBPS Probationary Officer (PO/MT XIV)",
-            "exam_type": "Central",
-            "state_name": None,
-            "category": "Banking",
-            "application_start_date": "2026-08-01",
-            "application_last_date": "2026-08-28",
-            "exam_date": "2026-10-19",
-            "total_vacancies": 3955,
-            "eligibility_criteria": "Graduation Degree in any discipline from a recognized University",
-            "direct_link": "https://ibps.in"
-        },
-        # Central - Railways
-        {
-            "title": "RRB Non-Technical Popular Categories (NTPC)",
-            "exam_type": "Central",
-            "state_name": None,
-            "category": "Railways",
-            "application_start_date": "2026-09-14",
-            "application_last_date": "2026-10-13",
-            "exam_date": "2026-12-10",
-            "total_vacancies": 11558,
-            "eligibility_criteria": "12th Pass or Any Graduate Degree depending on post",
-            "direct_link": "https://www.rrbchennai.gov.in"
-        },
-        # State - Tamil Nadu
-        {
-            "title": "TNPSC Combined Civil Services Examination II (Group 2 & 2A)",
-            "exam_type": "State",
-            "state_name": "Tamil Nadu",
-            "category": "State PSC",
-            "application_start_date": "2026-06-20",
-            "application_last_date": "2026-07-19",
-            "exam_date": "2026-09-28",
-            "total_vacancies": 2327,
-            "eligibility_criteria": "Bachelor's Degree in any subject",
-            "direct_link": "https://www.tnpsc.gov.in"
-        },
-        # State - Karnataka
-        {
-            "title": "KPSC Gazetted Probationers Preliminary Examination",
-            "exam_type": "State",
-            "state_name": "Karnataka",
-            "category": "State PSC",
-            "application_start_date": "2026-03-04",
-            "application_last_date": "2026-04-15",
-            "exam_date": "2026-08-27",
-            "total_vacancies": 384,
-            "eligibility_criteria": "Degree in Arts, Science, or Commerce",
-            "direct_link": "https://kpsc.kar.nic.in"
-        },
-        # State - Maharashtra
-        {
-            "title": "MPSC Maharashtra Civil Services Gazetted Combined Exam",
-            "exam_type": "State",
-            "state_name": "Maharashtra",
-            "category": "State PSC",
-            "application_start_date": "2026-01-05",
-            "application_last_date": "2026-01-25",
-            "exam_date": "2026-07-06",
-            "total_vacancies": 524,
-            "eligibility_criteria": "Graduate degree from a recognized university",
-            "direct_link": "https://mpsc.gov.in"
-        },
-        # State - Uttar Pradesh
-        {
-            "title": "UPPSC Combined State / Upper Subordinate Services (PCS)",
-            "exam_type": "State",
-            "state_name": "Uttar Pradesh",
-            "category": "State PSC",
-            "application_start_date": "2026-01-01",
-            "application_last_date": "2026-02-02",
-            "exam_date": "2026-10-27",
-            "total_vacancies": 220,
-            "eligibility_criteria": "Bachelor's Degree in any discipline",
-            "direct_link": "https://uppsc.up.nic.in"
-        }
+def scrape_rss_feeds():
+    """Scrapes structured XML RSS feeds which bypass HTML blockers."""
+    print("\n--- Scraping Real-Time RSS Feeds ---")
+    urls = [
+        "https://www.freejobalert.com/feed/"
     ]
-
-    print("Populating baseline pan-India exam data...")
-    for exam in baseline_exams:
-        upsert_exam(exam)
-    print("Baseline population complete.")
+    
+    headers = {"User-Agent": "Mozilla/5.0"}
+    
+    for url in urls:
+        try:
+            response = requests.get(url, headers=headers, timeout=15)
+            response.raise_for_status()
+            
+            # Parse the XML response
+            root = ET.fromstring(response.content)
+            
+            # Find all <item> tags in the RSS feed
+            items = root.findall('.//item')
+            
+            if not items:
+                print(f"No items found in {url}")
+                continue
+                
+            for item in items:
+                title_elem = item.find('title')
+                link_elem = item.find('link')
+                
+                if title_elem is None or link_elem is None:
+                    continue
+                    
+                title = title_elem.text.strip()
+                link = link_elem.text.strip()
+                
+                exam_type, state_name, category = detect_exam_metadata(title)
+                
+                upsert_exam({
+                    "title": title[:250],
+                    "exam_type": exam_type,
+                    "state_name": state_name,
+                    "category": category,
+                    "application_start_date": date.today(),
+                    "application_last_date": date.today() + timedelta(days=21), # Standard estimated window
+                    "exam_date": None,
+                    "total_vacancies": None,
+                    "eligibility_criteria": "Refer to official notification.",
+                    "direct_link": link
+                })
+        except Exception as e:
+            print(f"RSS Scraping error for {url}: {e}")
 
 if __name__ == "__main__":
-    run_seed_ingestion()
-    scrape_upsc_notifications()
+    print("🚀 Starting RSS Crawler...")
+    scrape_rss_feeds()
+    print("\n✅ Scraping finished.")
